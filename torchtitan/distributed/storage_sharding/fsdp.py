@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
@@ -36,6 +37,30 @@ __all__ = ["FullyShardConfig"]
 class FullyShardConfig(StorageShardingConfig):
     """PyTorch's FSDP2 ``fully_shard``, configured by the fields of
     ``StorageShardingConfig``."""
+
+    reuse_single_rank_grad_storage: bool = False
+    """Allow FSDP2 to adopt the first gradient's storage for singleton identity
+    reductions. Requires deferred gradient reduction and PyTorch support.
+    Enabling it also uses current-stream reduction buffers.
+    """
+
+    def __post_init__(self) -> None:
+        super(FullyShardConfig, self).__post_init__()
+        if self.reuse_single_rank_grad_storage:
+            if not self.defer_gradient_reduction or self.enable_cpu_offloading:
+                raise ValueError(
+                    "reuse_single_rank_grad_storage requires deferred reduction "
+                    "without FSDP parameter CPU offloading"
+                )
+            setter = getattr(FSDPModule, "set_reduce_buffers_in_current_stream", None)
+            if (
+                setter is None
+                or "reuse_single_rank_grad_storage"
+                not in inspect.signature(setter).parameters
+            ):
+                raise ValueError(
+                    "reuse_single_rank_grad_storage requires PyTorch FSDP2 support"
+                )
 
     def apply_to_decoder(
         self,
@@ -68,6 +93,11 @@ class FullyShardConfig(StorageShardingConfig):
             enable_fsdp_symm_mem,
             mixed_precision_policy,
         )
+
+        if self.reuse_single_rank_grad_storage and pp_enabled:
+            raise ValueError(
+                "reuse_single_rank_grad_storage does not support pipeline parallelism"
+            )
 
         # resolve_sparse_fsdp_mesh gives an expert mesh only under expert
         # parallelism, with ep in it.
@@ -182,6 +212,11 @@ class FullyShardConfig(StorageShardingConfig):
 
         # Disable FSDP's automatic gradient division for all FSDP modules
         disable_fsdp_gradient_division(model)
+        if self.reuse_single_rank_grad_storage:
+            # The keyword is only present in PyTorch versions that support
+            # adopting singleton gradient inputs.
+            set_reduce_buffers = getattr(model, "set_reduce_buffers_in_current_stream")
+            set_reduce_buffers(True, reuse_single_rank_grad_storage=True)
 
         # HSDP when the data-parallel mesh carries a replicate axis, else pure FSDP.
         if "dp_replicate" in (dp_mesh.mesh_dim_names or ()):

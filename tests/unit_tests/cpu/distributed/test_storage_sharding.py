@@ -8,6 +8,7 @@ from typing import cast
 
 import pytest
 import torch
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from torchtitan.distributed.storage_sharding import FullyShardConfig, SymmMemScope
@@ -31,6 +32,24 @@ def test_storage_sharding_config_rejects_unknown_symm_mem_scope() -> None:
         match=r"symm_mem_scope must be one of: .* \(got 'sparse'\)",
     ):
         FullyShardConfig(symm_mem_scope="sparse")  # pyrefly: ignore [bad-argument-type]
+
+
+def test_grad_storage_reuse_requires_deferred_reduction() -> None:
+    with pytest.raises(ValueError, match="requires deferred reduction"):
+        FullyShardConfig(reuse_single_rank_grad_storage=True)
+
+
+def test_grad_storage_reuse_requires_pytorch_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(
+        FSDPModule, "set_reduce_buffers_in_current_stream", raising=False
+    )
+    with pytest.raises(ValueError, match="requires PyTorch FSDP2 support"):
+        FullyShardConfig(
+            defer_gradient_reduction=True,
+            reuse_single_rank_grad_storage=True,
+        )
 
 
 @pytest.mark.parametrize("norm_type", [2.0, float("inf")])
