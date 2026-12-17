@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from torchtitan.components.optim import GradientClipper, Optim
+from torchtitan.components.optim.utils import init_optim_state
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.tools.utils import device_type
 
@@ -303,3 +304,24 @@ def test_optim_step_keeps_eager_state_outside_update(
         "lr_scheduler",
         "ema_4",
     ]
+
+
+def test_init_optim_state_uses_declared_gradient_dtype() -> None:
+    param = torch.nn.Parameter(torch.ones(3, dtype=torch.float32))
+    param.grad_dtype = torch.bfloat16
+    param.grad = torch.ones_like(param, dtype=torch.bfloat16)
+    saved_grad = param.grad
+    optimizer = torch.optim.SGD([param], lr=0.1, momentum=0.9)
+    dtypes = []
+    def record_grad_dtype(*_):
+        assert param.grad is not None
+        dtypes.append(param.grad.dtype)
+
+    optimizer.register_step_pre_hook(record_grad_dtype)
+
+    init_optim_state(optimizer)
+
+    assert dtypes == [torch.bfloat16]
+    assert param.grad is saved_grad
+    assert torch.equal(param, torch.ones_like(param))
+    assert optimizer.param_groups[0]["lr"] == 0.1
