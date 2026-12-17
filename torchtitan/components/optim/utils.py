@@ -54,7 +54,7 @@ def init_optim_state(optim: torch.optim.Optimizer) -> None:
     for param in params:
         param.grad = None
     for param in params_to_initialize:
-        param.grad = torch.zeros_like(param)
+        param.grad = torch.zeros_like(param, dtype=param.grad_dtype)
 
     # Some optimizers update parameters regardless of gradients due to lr, so set
     # lr to zero before stepping to keep parameters unchanged.
