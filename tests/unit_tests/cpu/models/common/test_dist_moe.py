@@ -1118,3 +1118,35 @@ def test_dist_moe_671b_recipe_topology(factory, dp_degree, num_microbatches) -> 
     (optimizer_config,) = config.optim.optimizer.optimizers
     assert isinstance(optimizer_config, AdamW.Config)
     assert optimizer_config.moment_dtype == "bfloat16"
+
+
+def test_persistent_bf16_wgrad_reuses_storage_after_zero_grad() -> None:
+    config = cast(
+        DistMoeRoutedExperts.Config, DistMoeTransform().transform(_stock_config())
+    )
+    config.persistent_bf16_wgrad = True
+    experts = cast(DistMoeRoutedExperts, config.build())
+    param = experts.w13.weight
+    parameters = {"w13": param}
+    kernel_shape = param.flatten(1, 2).shape
+
+    first, accumulate = experts._wgrad_destination(
+        parameters, "w13", kernel_shape, torch.bfloat16, param.device
+    )
+    assert accumulate and param.grad.dtype == torch.bfloat16
+    assert torch.equal(first, torch.zeros_like(first))
+    first.fill_(2)
+
+    next_microbatch, accumulate = experts._wgrad_destination(
+        parameters, "w13", kernel_shape, torch.bfloat16, param.device
+    )
+    assert accumulate and next_microbatch.data_ptr() == first.data_ptr()
+    assert torch.equal(next_microbatch, torch.full_like(first, 2))
+
+    experts.zero_grad(set_to_none=True)
+    assert param.grad is None
+    next_update, accumulate = experts._wgrad_destination(
+        parameters, "w13", kernel_shape, torch.bfloat16, param.device
+    )
+    assert accumulate and next_update.data_ptr() == first.data_ptr()
+    assert torch.equal(next_update, torch.zeros_like(first))
