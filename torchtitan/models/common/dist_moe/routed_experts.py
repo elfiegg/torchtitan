@@ -13,7 +13,9 @@ for model dimension.
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 
 import torch
@@ -21,9 +23,11 @@ import torch.nn.functional as F
 import torch_remat as remat
 
 from torchtitan.distributed.local_compile import local_compile
+from torchtitan.distributed.utils import get_local_tensor
 from torchtitan.models.base.module import Module
 
 from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.common.linear.inplace_wgrad_accum import uses_inplace_wgrad_accum
 
 from . import _dist_moe as dist_moe
 from .runtime import DistMoeRuntime
@@ -79,6 +83,9 @@ class DistMoeRoutedExperts(Module):
             inplace_wgrad_accum: Whether Dist-MoE writes W13/W2 gradients
                 directly into existing standard ``parameter.grad`` buffers.
                 This is enabled by default and remains visible to graph tracing.
+            persistent_bf16_wgrad: Reuse BF16 gradient storage between updates
+                in eager training. Requires an optimizer that accepts BF16
+                gradients and serialized backward on one compute stream.
             bf16_grouped_gemm_preset: Optional expert override for the annex's
                 BF16 FPROP/DGRAD grouped-GEMM schedule. ``None`` selects the
                 shape-aware production defaults.
@@ -98,6 +105,7 @@ class DistMoeRoutedExperts(Module):
         top_k: int
         output_postprocess: Module.Config | None = None
         inplace_wgrad_accum: bool = True
+        persistent_bf16_wgrad: bool = False
         bf16_grouped_gemm_preset: dist_moe.Bf16GroupedGemmPreset | None = None
         activation: Literal["swiglu", "swiglu_clamped", "situ_glu"] = "swiglu"
         swiglu_alpha: float | None = None
@@ -147,6 +155,13 @@ class DistMoeRoutedExperts(Module):
         self.num_experts = config.w13.group_size
         self.top_k = config.top_k
         self.inplace_wgrad_accum = config.inplace_wgrad_accum
+        self.persistent_bf16_wgrad = config.persistent_bf16_wgrad
+        self._wgrad_buffers: dict[
+            str, tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor]
+        ] = {}
+        if self.persistent_bf16_wgrad:
+            self.w13.weight.grad_dtype = torch.bfloat16
+            self.w2.weight.grad_dtype = torch.bfloat16
         self.bf16_grouped_gemm_preset = config.bf16_grouped_gemm_preset
         self.block_scaled_config: dist_moe.BlockScaledConfig | None = None
         self.activation = config.activation
@@ -171,6 +186,44 @@ class DistMoeRoutedExperts(Module):
         w2_EDF = self.w2.weight
         w13_EFD = w13_E2FD.flatten(1, 2)
         return w13_EFD, w2_EDF
+
+    @torch.no_grad()
+    def _wgrad_destination(
+        self,
+        parameters: dict[str, torch.Tensor],
+        name: str,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, bool]:
+        param = parameters[name]
+        if not param.requires_grad or dtype != torch.bfloat16:
+            raise RuntimeError(
+                "Persistent Dist-MoE WGRAD requires trainable BF16 gradients"
+            )
+
+        grad = param.grad
+        first_write = grad is None
+        if grad is None:
+            cached = self._wgrad_buffers.get(name)
+            # The unsharded FSDP parameter is stable across updates.
+            if cached is not None and cached[0]() is param:
+                grad = cached[1]
+            else:
+                grad = torch.empty_like(param, dtype=dtype)
+                self._wgrad_buffers[name] = (weakref.ref(param), grad)
+        local_grad = get_local_tensor(grad)
+        if (
+            local_grad.device != device
+            or local_grad.dtype != dtype
+            or not local_grad.is_contiguous()
+            or local_grad.numel() != shape.numel()
+        ):
+            raise RuntimeError("Persistent Dist-MoE WGRAD storage changed layout")
+        if first_write:
+            local_grad.zero_()
+            param.grad = grad
+        return local_grad.view(shape), True
 
     def forward(
         self,
@@ -222,8 +275,24 @@ class DistMoeRoutedExperts(Module):
                 topk_expert_ids_TK, (0, 0, 0, num_padded_tokens), value=-1
             )
         w13_operand, w2_operand = self._weight_operands()
+        wgrad_options = {}
+        if self.persistent_bf16_wgrad:
+            w13, w2 = self.w13.weight, self.w2.weight
+            w13_active = uses_inplace_wgrad_accum(True, w13, self)
+            w2_active = uses_inplace_wgrad_accum(True, w2, self)
+            if w13_active != w2_active or (
+                w13_active and self.block_scaled_config is not None
+            ):
+                raise ValueError(
+                    "Persistent Dist-MoE WGRAD requires two trainable BF16 projections"
+                )
+            if w13_active:
+                wgrad_options["wgrad_destination_fn"] = partial(
+                    self._wgrad_destination, {"w13": w13, "w2": w2}
+                )
         execution_options = dist_moe.ExecutionOptions(
-            inplace_wgrad_accum=self.inplace_wgrad_accum,
+            inplace_wgrad_accum=self.inplace_wgrad_accum and not wgrad_options,
+            **wgrad_options,
             experts_output_postprocess=self.output_postprocess,
             # -1 routes come from the padding mask (rows inside the call) and
             # from the pad above (rows appended up to the call size). A Python
