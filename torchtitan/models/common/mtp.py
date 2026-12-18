@@ -147,6 +147,8 @@ class MTPDecoder(Decoder):
 
     def __init__(self, config: Config):
         super().__init__(config)
+        for layer_config in config.mtp_layers:
+            self._register_attention_metadata_configs(layer_config)
         self.mtp_layers = ModuleList(
             layer_config.build() for layer_config in config.mtp_layers
         )

@@ -296,10 +296,7 @@ class Decoder(BaseModel):
             type[InnerAttention], list[InnerAttention.Config]
         ] = {}
         for layer_config in config.layers:
-            for _, inner, _, _ in layer_config.traverse(InnerAttention.Config):
-                backend = inner._owner
-                assert backend is not None and issubclass(backend, InnerAttention)
-                self._attention_metadata_configs.setdefault(backend, []).append(inner)
+            self._register_attention_metadata_configs(layer_config)
         self._uses_aux_loss = next(config.traverse(AuxLoss.Config), None) is not None
 
         self.tok_embeddings = config.tok_embeddings.build()
@@ -568,6 +565,14 @@ class Decoder(BaseModel):
             input_shardings=input_shardings,
             permutation=permutation,
         )
+
+    def _register_attention_metadata_configs(
+        self, layer_config: TransformerBlock.Config
+    ) -> None:
+        for _, inner, _, _ in layer_config.traverse(InnerAttention.Config):
+            backend = inner._owner
+            assert backend is not None and issubclass(backend, InnerAttention)
+            self._attention_metadata_configs.setdefault(backend, []).append(inner)
 
     def _get_attention_metadata(
         self,
