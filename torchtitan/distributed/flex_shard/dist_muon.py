@@ -11,7 +11,8 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
+from inspect import signature
 from typing import Any, cast, Literal, NoReturn, overload
 
 import torch
@@ -254,8 +255,10 @@ class DistMuon(Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: str | None = None,
         ns_device: Literal["accelerator"] | None = None,
+        use_wide_batched_symmetric_mm: bool = False,
     ) -> None:
         self._ns_device = self._resolve_ns_device(ns_device)
+        self._use_wide_batched_symmetric_mm = use_wide_batched_symmetric_mm
         self._momentum_kernel = None
         self._normalizer = None
         self._update_kernel = None
@@ -514,6 +517,7 @@ class DistMuon(Optimizer):
             _device_mesh_ranks(compute_layout.param.device_mesh),
             tuple(map(str, compute_layout.param.placements)),
             self._group_signature(compute_layout),
+            self._use_wide_batched_symmetric_mm,
         )
 
     def _group(self, compute_layout: _ParameterComputeLayout) -> dict[str, Any]:
@@ -688,6 +692,7 @@ class DistMuon(Optimizer):
             ns_steps=group["ns_steps"],
             eps=group["eps"],
             normalizer=self._normalizer,
+            use_wide_batched_symmetric_mm=self._use_wide_batched_symmetric_mm,
         )
         if staged is not compute:
             compute.copy_(staged, non_blocking=False)
@@ -1835,6 +1840,7 @@ def _compute_muon_direction(
     ns_steps: int,
     eps: float,
     normalizer: Callable[[Tensor, Tensor, float], None] | None = None,
+    use_wide_batched_symmetric_mm: bool = False,
 ) -> Tensor:
     """Compute independent matrix directions with relative shape scaling."""
     reference_ratio = (
@@ -1851,6 +1857,7 @@ def _compute_muon_direction(
                 ns_steps=ns_steps,
                 eps=eps,
                 normalizer=normalizer,
+                use_wide_batched_symmetric_mm=use_wide_batched_symmetric_mm,
             )
         )
         if reference_ratio is None:
@@ -1941,6 +1948,51 @@ def _apply_muon_update(
     return parameter
 
 
+@lru_cache(maxsize=1)
+def _load_wide_batched_symmetric_mm() -> Callable[..., Tensor] | None:
+    """Resolve the optional vendor entry point with the required epilogue."""
+    try:
+        from torch._inductor.utils import ensure_cute_available
+
+        if not ensure_cute_available():
+            return None
+        from torch._vendor.quack.gemm_interface import gemm_symmetric
+    except (ImportError, OSError, ValueError):
+        return None
+
+    try:
+        gemm_signature = signature(gemm_symmetric)
+        gemm_signature.bind(None, None)
+        gemm_signature.bind(None, None, C=None, alpha=1.0, beta=1.0)
+    except (TypeError, ValueError):
+        return None
+    return gemm_symmetric
+
+
+def _wide_batched_symmetric_mm(
+    matrices: Tensor,
+    coefficients: tuple[_NSCoefficients, ...],
+    *,
+    transposed: bool,
+) -> Callable[..., Tensor] | None:
+    """Select the currently qualified SM103 geometry and iteration count."""
+    if (
+        transposed
+        or matrices.shape[-2:] != (2048, 4096)
+        or math.prod(matrices.shape[:-2]) != 128
+        or matrices.device.type != "cuda"
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability(matrices.device) != (10, 3)
+        or len(coefficients) != 10
+        or not all(
+            c != 0 and math.isfinite(a) and math.isfinite(b) and math.isfinite(c)
+            for a, b, c in coefficients
+        )
+    ):
+        return None
+    return _load_wide_batched_symmetric_mm()
+
+
 def _zeropower_via_newtonschulz(
     update: Tensor,
     *,
@@ -1948,6 +2000,7 @@ def _zeropower_via_newtonschulz(
     ns_steps: int,
     eps: float,
     normalizer: Callable[[Tensor, Tensor, float], None] | None = None,
+    use_wide_batched_symmetric_mm: bool = False,
 ) -> Tensor:
     """Compute Muon's approximate polar factor without optimizer state."""
     coefficients_by_step = _ns_coefficients_by_step(ns_coefficients, ns_steps)
@@ -1998,14 +2051,30 @@ def _zeropower_via_newtonschulz(
             del gram_update
     else:
         original_shape = result.shape
+        wide_symmetric_mm = (
+            _wide_batched_symmetric_mm(
+                result, coefficients_by_step, transposed=transposed
+            )
+            if use_wide_batched_symmetric_mm
+            else None
+        )
+        if wide_symmetric_mm is not None:
+            result = result.contiguous()
         matrices = result.reshape(-1, *original_shape[-2:])
         # The loop replaces matrices; do not retain the initial BF16 storage.
         del result
         # Batched kernels and independent matrix calls can use different BF16
         # reduction orders.
         for a, b, c in coefficients_by_step:
-            gram = matrices @ matrices.transpose(-2, -1)
-            gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            if wide_symmetric_mm is None:
+                gram = matrices @ matrices.transpose(-2, -1)
+                gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            else:
+                gram = wide_symmetric_mm(matrices, matrices.mT)
+                # Round once after combining bG + cG², as with baddbmm.
+                gram_update = wide_symmetric_mm(
+                    gram, gram.mT, C=gram, alpha=c, beta=b
+                )
             del gram
             matrices = torch.baddbmm(matrices, gram_update, matrices, beta=a)
             del gram_update

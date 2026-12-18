@@ -274,6 +274,11 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         Newton-Schulz there and copies the result back. Momentum, parameters,
         gradients and the exchange between ranks stay where they are, so this only
         changes anything when the parameters live on the host."""
+        use_wide_batched_symmetric_mm: bool = False
+        """Opt into the symmetric Newton-Schulz kernel for 128 wide BF16
+        matrices of shape [2048, 4096] on SM103 and ten steps with finite
+        coefficients and nonzero quadratic terms. Uses the stock path when the
+        required vendor GEMM is unavailable."""
         redistribution_process_group_options: ProcessGroupOptions | None = None
         """Options for DistMuon's dedicated transport communicators, e.g.
         ``NCCLProcessGroupOptions(max_ctas=8, split_share=False)``; None: no
@@ -353,6 +358,7 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
             ns_device=config.ns_device,
+            use_wide_batched_symmetric_mm=config.use_wide_batched_symmetric_mm,
         )
 
 
