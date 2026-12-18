@@ -21,7 +21,7 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.common.rope import _RotatePairs, ComplexRoPE, RoPE
+from torchtitan.models.common.rope import _RotatePairs, _RotateTail, ComplexRoPE, RoPE
 
 __all__ = ["DeepSeekMLAAttention"]
 
@@ -210,32 +210,3 @@ class DeepSeekMLAAttention(Attention):
         )
         q_pe, k_pe = self.rope(q_pe, k_pe, positions)
         return torch.cat([q_nope, q_pe], dim=-1), k_pe
-
-
-class _RotateTail(torch.autograd.Function):
-    """Rotate the last ``2 * cos.shape[-1]`` dims of contiguous bf16 rows; copy the rest.
-
-    The rotation runs on the whole row viewed as int32 pairs: slicing the tail out first gives
-    a strided view, which ``_RotatePairs`` can only read as halves. A Function because the int32
-    views have no autograd. Needs an even storage offset; q comes straight from its projection.
-    """
-
-    @staticmethod
-    def forward(  # pyrefly: ignore[bad-override]
-        ctx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-    ) -> torch.Tensor:
-        ctx.save_for_backward(cos, sin)
-        return _RotateTail.rotate(x, cos, sin)
-
-    @staticmethod
-    def backward(ctx, grad: torch.Tensor):  # pyrefly: ignore[bad-override]
-        cos, sin = ctx.saved_tensors
-        return _RotateTail.rotate(grad, cos, -sin), None, None
-
-    @staticmethod
-    def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        words = x.view(torch.int32)
-        num_pairs = cos.shape[-1]
-        kept, tail = words.split([words.shape[-1] - num_pairs, num_pairs], dim=-1)
-        rotated = _RotatePairs.rotate(tail, cos, sin)
-        return torch.cat([kept, rotated], dim=-1).view(torch.bfloat16)

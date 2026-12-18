@@ -11,6 +11,7 @@ import torch
 import torch_remat as remat
 from torch.export import register_dataclass
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
 from torchtitan.models.common.attention import (
@@ -23,7 +24,7 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.attn_gym import AuxRequest, gather_attn
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.common.rope import RoPE
+from torchtitan.models.common.rope import _RotatePairs, _RotateTail, ComplexRoPE, RoPE
 
 from .compressor import compressed_cu_seqlens, Compressor, Indexer, SparseIndexerLoss
 
@@ -317,6 +318,7 @@ class DeepSeekV4Attention(Attention):
         n_layers: int = 4
         layer_id: int = 0
         mask_type: str = "causal"
+        packed_rope_tail: bool = False
 
         # Sub-module configs — declared as fields so the sharding system can
         # set sharding_config on them before build().
@@ -389,6 +391,7 @@ class DeepSeekV4Attention(Attention):
         self.layer_id = cfg.layer_id
         self.n_layers = cfg.n_layers
         self.rope = cfg.rope.build()
+        self.packed_rope_tail = cfg.packed_rope_tail
 
         # Build all sub-modules from their configs.
         self.wq_a = cfg.wq_a.build()
@@ -408,6 +411,55 @@ class DeepSeekV4Attention(Attention):
             self.compressor_128 = cfg.compressor_128.build()
 
         self.inner_attention = cfg.inner_attention.build()
+
+    def _apply_split_rope_tail(self, x, key, positions, *, inverse=False):
+        rd = self.rope_head_dim
+        prefix, tail = x.split([x.shape[-1] - rd, rd], dim=-1)
+        rotated = self.rope(tail, key, positions, inverse=inverse)
+        if key is None:
+            return torch.cat([prefix, rotated], dim=-1)
+        tail, key = rotated
+        return torch.cat([prefix, tail], dim=-1), key
+
+    @local_compile(
+        "dsv4_packed_rope_tail",
+        is_batch_invariant=True,
+        is_bitwise=False,
+        recompile_limit=32,
+        options={
+            "max_pointwise_cat_inputs": 0,
+            "max_complex_pointwise_cat_inputs": 0,
+            "triton.autotune_pointwise": False,
+        },
+    )
+    def _apply_packed_rope_tail(self, x, key, positions, *, inverse=False):
+        # Keep the native path when this non-bitwise region is bound eagerly.
+        if not torch.compiler.is_compiling():
+            return self._apply_split_rope_tail(x, key, positions, inverse=inverse)
+
+        cache = self.rope._reshape_cache(x, positions).unflatten(-1, (-1, 2))
+        cos, sin = cache[..., 0], cache[..., 1]
+        if inverse:
+            sin = -sin
+        rotated = _RotateTail.apply(x, cos, sin)
+        if key is None:
+            return rotated
+        return rotated, _RotatePairs.apply(key, cos, sin)
+
+    def _can_pack_rope_tail(self, x):
+        return (
+            self.packed_rope_tail
+            and type(self.rope) is ComplexRoPE
+            and x.is_cuda
+            and torch.version.hip is None
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.storage_offset() % 2 == 0
+            and x.shape[-1] % 2 == 0
+            and 0 < self.rope_head_dim <= x.shape[-1]
+            and self.rope_head_dim == self.rope.config.dim
+            and self.rope_head_dim % 2 == 0
+        )
 
     def forward(
         self,
@@ -432,6 +484,12 @@ class DeepSeekV4Attention(Attention):
 
         num_tokens = x.size(0)
         rd = self.rope_head_dim
+        # Limit this opt-in to the unsharded head/context path validated so far.
+        can_pack_rope = (
+            self.packed_rope_tail
+            and tp_group is None
+            and spmd_mesh_group(MeshAxisName.CP) is None
+        )
 
         qr = self.wq_a(x)
         # q_norm reads the wq_a projection output with bare ops.
@@ -444,7 +502,6 @@ class DeepSeekV4Attention(Attention):
         # The rescale reads the wq_b projection output with bare ops.
         remat.recompute_needs_tensor(q)
         q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + self.norm_eps)
-        q_nope, q_rope = torch.split(q, [self.head_dim - rd, rd], dim=-1)
 
         kv = self.wkv(x)
         # kv_norm reads the wkv projection output with bare ops.
@@ -452,8 +509,11 @@ class DeepSeekV4Attention(Attention):
         kv = self.kv_norm(kv)
         kv_nope, kv_rope = torch.split(kv, [self.head_dim - rd, rd], dim=-1)
 
-        q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
-        q = torch.cat([q_nope, q_rope], dim=-1)
+        if can_pack_rope and self._can_pack_rope_tail(q):
+            remat.recompute_needs_tensor(q, kv_rope)
+            q, kv_rope = self._apply_packed_rope_tail(q, kv_rope.unsqueeze(1), positions)
+        else:
+            q, kv_rope = self._apply_split_rope_tail(q, kv_rope.unsqueeze(1), positions)
         kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
 
         attn_sink_param = self.attn_sink.weight.squeeze(-1)
@@ -503,9 +563,14 @@ class DeepSeekV4Attention(Attention):
                 attention_metadata=attention_metadata,
             )
 
-        o_nope, o_rope = torch.split(o, [self.head_dim - rd, rd], dim=-1)
-        o_rope = self.rope(o_rope, positions=positions, inverse=True)
-        o = torch.cat([o_nope, o_rope], dim=-1)
+        if can_pack_rope and o.is_cuda and torch.version.hip is None:
+            # A replay placeholder does not preserve the original storage
+            # offset. Save attention output before testing its packing layout.
+            remat.recompute_needs_tensor(o)
+        if can_pack_rope and self._can_pack_rope_tail(o):
+            o = self._apply_packed_rope_tail(o, None, positions, inverse=True)
+        else:
+            o = self._apply_split_rope_tail(o, None, positions, inverse=True)
 
         with spmd.local():
             n_local_heads = o.shape[1]

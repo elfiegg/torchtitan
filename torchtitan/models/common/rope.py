@@ -420,15 +420,63 @@ class _RotatePairs(torch.autograd.Function):
             # view would be copied first.
             x_pairs = x.float().unflatten(-1, (-1, 2))
             x_real, x_imag = x_pairs[..., 0], x_pairs[..., 1]
+        if out_dtype == torch.bfloat16:
+            pairs = _RotatePairs.pack_bf16(x_real, x_imag, cos, sin)
+            return pairs if packed else pairs.view(torch.bfloat16)
         real = (x_real * cos - x_imag * sin).to(out_dtype)
         imag = (x_real * sin + x_imag * cos).to(out_dtype)
-        if out_dtype == torch.bfloat16:
-            # Write each rotated pair as one int32 so stores stay contiguous; a store per half
-            # writes every other element.
-            low = real.view(torch.int16).to(torch.int32) & 0xFFFF
-            high = imag.view(torch.int16).to(torch.int32) << 16
-            return low | high if packed else (low | high).view(torch.bfloat16)
         return torch.stack((real, imag), dim=-1).flatten(-2)
+
+    @staticmethod
+    def pack_bf16(
+        real: torch.Tensor,
+        imag: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        # One int32 store per pair instead of a strided store per half.
+        rotated_real = (real * cos - imag * sin).to(torch.bfloat16)
+        rotated_imag = (real * sin + imag * cos).to(torch.bfloat16)
+        low = rotated_real.view(torch.int16).to(torch.int32) & 0xFFFF
+        high = rotated_imag.view(torch.int16).to(torch.int32) << 16
+        return low | high
+
+
+class _RotateTail(torch.autograd.Function):
+    """Rotate the last ``2 * cos.shape[-1]`` dims of contiguous bf16 rows; copy the rest.
+
+    The rotation runs on the whole row viewed as int32 pairs: slicing the tail out first gives
+    a strided view, which ``_RotatePairs`` can only read as halves. A Function because the int32
+    views have no autograd. Needs an even storage offset; q comes straight from its projection.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        ctx.save_for_backward(cos, sin)
+        return _RotateTail.rotate(x, cos, sin)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):  # pyrefly: ignore[bad-override]
+        cos, sin = ctx.saved_tensors
+        # Autograd can supply expanded, sliced or transposed gradients.
+        # Cast only the rotary tail to FP32, avoiding a widening dtype view
+        # of the gradient storage. Copy the no-RoPE prefix in BF16.
+        width = 2 * cos.shape[-1]
+        prefix, rotary = grad.split([grad.shape[-1] - width, width], dim=-1)
+        halves = rotary.float().unflatten(-1, (-1, 2))
+        real, imag = halves[..., 0], halves[..., 1]
+        rotated = _RotatePairs.pack_bf16(real, imag, cos, -sin).view(torch.bfloat16)
+        return torch.cat([prefix, rotated], dim=-1), None, None
+
+    @staticmethod
+    def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        words = x.view(torch.int32)
+        num_pairs = cos.shape[-1]
+        kept, tail = words.split([words.shape[-1] - num_pairs, num_pairs], dim=-1)
+        rotated = _RotatePairs.rotate(tail, cos, sin)
+        return torch.cat([kept, rotated], dim=-1).view(torch.bfloat16)
 
 
 class ComplexVisionRoPE(RoPE):
