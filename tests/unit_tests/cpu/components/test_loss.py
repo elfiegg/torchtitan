@@ -27,6 +27,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 from torchtitan.components.loss import (
     _LossParallelCrossEntropy,
     ChunkedLossWrapper,
+    CompactChunkedLossWrapper,
     compute_kept_set_logprobs,
     compute_logprobs,
     compute_topk_logprobs,
@@ -1373,6 +1374,106 @@ class TestChunkedLossWrapper(unittest.TestCase):
         # Bypass isinstance(model, Decoder) check for unit testing
         chunked_loss.lm_head = model.output
         return model, chunked_loss
+
+    def test_compact_readout_preserves_shared_mtp_head_and_does_not_drop_overflow(self):
+        torch.manual_seed(42)
+        num_tokens, capacity, num_chunks = 8, 4, 2
+        for main_rows, mtp_rows, nonfinite, expected_rows in (
+            ((0, 3, 5, 7), (1, 4), None, capacity),
+            ((), (), None, capacity),
+            ((0, 3, 7), (0, 2, 3, 5, 7), None, num_tokens),
+            (tuple(range(num_tokens)), tuple(range(num_tokens)), None, num_tokens),
+            ((0, 3, 7), (1, 4), float("nan"), num_tokens),
+            ((0, 3, 7), (1, 4), float("inf"), num_tokens),
+        ):
+            with self.subTest(
+                main_rows=main_rows, mtp_rows=mtp_rows, nonfinite=nonfinite
+            ):
+                head = nn.Linear(5, 17)
+                compact_head = copy.deepcopy(head)
+                projected_rows = []
+                compact_head.register_forward_pre_hook(
+                    lambda _, inputs: projected_rows.append(inputs[0].shape[0])
+                )
+                inner_loss = MTPLossWrapper.Config(
+                    mtp_scale=0.3, loss_fn=CrossEntropyLoss.Config(z_loss_weight=0.01)
+                )
+                dense = ChunkedLossWrapper.Config(
+                    num_chunks=num_chunks, loss_fn=inner_loss
+                ).build()
+                compact = CompactChunkedLossWrapper.Config(
+                    capacity=capacity, num_chunks=num_chunks, loss_fn=inner_loss
+                ).build()
+                dense.set_lm_head(head)
+                compact.set_lm_head(compact_head)
+                targets = tuple(
+                    torch.tensor(
+                        [
+                            i + 1 if i in rows else IGNORE_INDEX
+                            for i in range(num_tokens)
+                        ]
+                    )
+                    for rows in (main_rows, mtp_rows)
+                )
+                counts = torch.tensor([len(main_rows), len(mtp_rows)])
+                inputs = tuple(
+                    torch.randn(num_tokens, 5, requires_grad=True) for _ in targets
+                )
+                if nonfinite is not None:
+                    with torch.no_grad():
+                        inputs[0][
+                            2, 0
+                        ] = nonfinite  # Ignored and outside the compact rows.
+                compact_inputs = tuple(
+                    t.detach().clone().requires_grad_(True) for t in inputs
+                )
+
+                loss, metrics = dense(inputs, targets, counts)
+                compact_loss, compact_metrics = compact(compact_inputs, targets, counts)
+                loss.backward()
+                compact_loss.backward()
+
+                equal_nan = nonfinite is not None
+                torch.testing.assert_close(compact_loss, loss, equal_nan=equal_nan)
+                torch.testing.assert_close(
+                    compact_metrics, metrics, equal_nan=equal_nan
+                )
+                torch.testing.assert_close(
+                    compact_head.weight.grad, head.weight.grad, equal_nan=equal_nan
+                )
+                torch.testing.assert_close(
+                    compact_head.bias.grad, head.bias.grad, equal_nan=equal_nan
+                )
+                for compact_input, dense_input in zip(
+                    compact_inputs, inputs, strict=True
+                ):
+                    torch.testing.assert_close(
+                        compact_input.grad, dense_input.grad, equal_nan=equal_nan
+                    )
+                self.assertEqual(
+                    projected_rows,
+                    [expected_rows // num_chunks] * (num_chunks * len(targets)),
+                )
+
+    def test_compact_readout_preserves_single_cross_entropy(self):
+        torch.manual_seed(42)
+        head = nn.Linear(5, 17)
+        compact_head = copy.deepcopy(head)
+        compact = CompactChunkedLossWrapper.Config(capacity=3, num_chunks=1).build()
+        compact.set_lm_head(compact_head)
+        hidden = torch.randn(5, 5, requires_grad=True)
+        compact_hidden = hidden.detach().clone().requires_grad_(True)
+        labels = torch.tensor([1, IGNORE_INDEX, 3, IGNORE_INDEX, 5])
+        count = labels.ne(IGNORE_INDEX).sum()
+
+        loss = cross_entropy_loss(head(hidden), labels) / count
+        compact_loss, _ = compact(compact_hidden, labels, count)
+        loss.backward()
+        compact_loss.backward()
+
+        torch.testing.assert_close(compact_loss, loss)
+        torch.testing.assert_close(compact_hidden.grad, hidden.grad)
+        torch.testing.assert_close(compact_head.weight.grad, head.weight.grad)
 
     def _torch_chunk_loss_reference(
         self,

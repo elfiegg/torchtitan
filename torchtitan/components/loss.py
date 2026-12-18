@@ -34,6 +34,9 @@ LossInputT = TypeVar("LossInputT", contravariant=True)
 class Loss(Function[LossResult], Generic[LossInputT], ABC):
     """Callable loss contract used by trainers and loss wrappers."""
 
+    supports_ignored_token_compaction = False
+    """Whether dropping ignored rows preserves the loss, metrics and gradients."""
+
     @dataclass(kw_only=True, slots=True)
     class Config(Function.Config):
         """Base configuration type for loss components."""
@@ -362,6 +365,8 @@ class _LossParallelCrossEntropy(torch.autograd.Function):
 
 class CrossEntropyLoss(Loss[torch.Tensor]):
     """Cross-entropy loss with sum reduction for token-based normalization."""
+
+    supports_ignored_token_compaction = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(Loss.Config):
@@ -1232,4 +1237,123 @@ class ChunkedLossWrapper(Loss[LossInput]):
             *hidden_states,
             *accumulated_grads,
             total_loss,
+        )
+
+
+class CompactChunkedLossWrapper(ChunkedLossWrapper):
+    """Project only a fixed-size subset containing every supervised token.
+
+    The existing chunked backward receives the packed rows and original token
+    denominators. The head must be a deterministic projection with no
+    cross-token statistics or stochastic effects. Extra loss kwargs, local
+    capacity overflow, and nonfinite features use dense readout. The joint
+    safety check synchronizes once with the host. Use eager execution with
+    accelerator graphs disabled and TP degree 1.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(ChunkedLossWrapper.Config):
+        capacity: int
+        """Maximum projected rows per output and local microbatch."""
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        if (
+            self.num_chunks < 1
+            or config.capacity < 1
+            or config.capacity % self.num_chunks
+        ):
+            raise ValueError(
+                "Readout capacity and num_chunks must be positive, and capacity "
+                "must be divisible by num_chunks."
+            )
+        if not getattr(self.loss_fn, "supports_ignored_token_compaction", False):
+            raise ValueError(
+                "Compact readout requires a loss that supports dropping ignored tokens."
+            )
+        self.capacity = config.capacity
+
+    def __call__(
+        self,
+        pred: LossInput,
+        labels: LossInput,
+        global_loss_token_counts: torch.Tensor | None = None,
+        **loss_inputs: Any,
+    ) -> LossResult:
+        if isinstance(pred, torch.Tensor) and isinstance(labels, torch.Tensor):
+            is_single = True
+            outputs, targets = (pred,), (labels,)
+        elif (
+            isinstance(pred, tuple)
+            and isinstance(labels, tuple)
+            and pred
+            and len(pred) == len(labels)
+        ):
+            is_single = False
+            outputs, targets = pred, labels
+        else:
+            raise ValueError("Compact readout requires aligned hidden and labels.")
+
+        if any(
+            hidden.ndim != 2 or label.ndim != 1 or hidden.shape[0] != label.shape[0]
+            for hidden, label in zip(outputs, targets, strict=True)
+        ):
+            raise ValueError("Compact readout expects [T, D] features and [T] labels.")
+        if any(label.shape[0] % self.num_chunks for label in targets):
+            raise ValueError(
+                "Compact readout token counts must divide into equal chunks."
+            )
+        device_module = torch.get_device_module(outputs[0].device)
+        is_capturing = getattr(device_module, "is_current_stream_capturing", None)
+        if (
+            torch.compiler.is_compiling()
+            or spmd.is_type_checking()
+            or spmd_mesh_size("tp") > 1
+            or (is_capturing is not None and is_capturing())
+        ):
+            raise ValueError(
+                "Compact readout requires eager execution without "
+                "typechecking or tensor parallelism."
+            )
+        if (
+            any(label.shape[0] <= self.capacity for label in targets)
+            or any(hidden.numel() == 0 for hidden in outputs)
+            or loss_inputs
+        ):
+            return super().__call__(
+                pred, labels, global_loss_token_counts, **loss_inputs
+            )
+
+        valid = tuple(label.ne(IGNORE_INDEX) for label in targets)
+        overflow = torch.stack([mask.sum() for mask in valid]).amax() > self.capacity
+        # Dropping ignored nonfinite inputs can hide a NaN in the dense head
+        # gradient. Check the extrema without materializing a feature-size mask.
+        extrema = [
+            value for hidden in outputs for value in torch.aminmax(hidden.detach())
+        ]
+        nonfinite = ~torch.isfinite(torch.stack(extrema)).all()
+        if (overflow | nonfinite).item():
+            return super().__call__(
+                pred, labels, global_loss_token_counts, **loss_inputs
+            )
+
+        indices = []
+        for mask in valid:
+            positions = torch.arange(
+                mask.shape[0], device=mask.device, dtype=torch.int32
+            )
+            # Rank supervised tokens ahead of padding, preserving their order.
+            priority = positions - mask.to(torch.int32) * mask.shape[0]
+            indices.append(priority.topk(self.capacity, largest=False).indices)
+        compact_pred = tuple(
+            t.index_select(0, idx) for t, idx in zip(outputs, indices, strict=True)
+        )
+        compact_labels = tuple(
+            t.index_select(0, idx) for t, idx in zip(targets, indices, strict=True)
+        )
+        return super().__call__(
+            compact_pred[0] if is_single else compact_pred,
+            compact_labels[0] if is_single else compact_labels,
+            global_loss_token_counts,
+            **loss_inputs,
         )
