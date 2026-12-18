@@ -1031,6 +1031,8 @@ def register_moe_load_balancing_hook(
     optimizers: Optimizer,
     model_parts: list[nn.Module],
     parallelism_context: ParallelismContext,
+    *,
+    allow_mixed_coefficients: bool = False,
 ) -> None:
     """Register an optimizer step pre-hook for MoE auxiliary-loss-free load balancing.
 
@@ -1041,6 +1043,7 @@ def register_moe_load_balancing_hook(
         optimizers: The optimizers container to register the hook on.
         model_parts: List of model parts that may contain MoE layers.
         parallelism_context: Parallel dimensions for distributed communication.
+        allow_mixed_coefficients: Update only layers with a configured coefficient.
     """
 
     def _iter_moe_layers(
@@ -1064,21 +1067,13 @@ def register_moe_load_balancing_hook(
                             yield transformer_block, cast(_MoELike, moe)
 
     # for MoE auxiliary-loss-free load balancing
-    def _update_expert_bias(
-        model_parts: list[nn.Module],
-        parallelism_context: ParallelismContext,
-    ):
+    def _update_expert_bias():
         loss_mesh = parallelism_context.get_optional_mesh("loss")
         # TODO: Currently this sync is blocking (thus exposed) and happens on the
         # default compute stream. Need to assess if this is OK performance-wise.
-        tokens_per_expert_E_list = []
-        for _, moe in _iter_moe_layers(model_parts):
-            tokens_per_expert_E_list.append(moe.router.tokens_per_expert_E)
-
-        if not tokens_per_expert_E_list:
-            return
-
-        tokens_per_expert_E_by_layer = torch.vstack(tokens_per_expert_E_list)
+        tokens_per_expert_E_by_layer = torch.vstack(
+            [moe.router.tokens_per_expert_E for moe in balanced_layers]
+        )
 
         if parallelism_context.ep_enabled and parallelism_context.tp > 1:
             torch.distributed.all_reduce(
@@ -1091,16 +1086,14 @@ def register_moe_load_balancing_hook(
                 group=loss_mesh.get_group(),
                 op=torch.distributed.ReduceOp.SUM,
             )
-        moe_layer_idx = 0
         with torch.no_grad():
-            for _transformer_block, moe in _iter_moe_layers(model_parts):
+            for moe, tokens_per_expert_E in zip(
+                balanced_layers, tokens_per_expert_E_by_layer
+            ):
                 load_balance_coeff = moe.load_balance_coeff
                 assert load_balance_coeff is not None
 
-                tokens_per_expert_E = tokens_per_expert_E_by_layer[
-                    moe_layer_idx
-                ].float()
-                moe_layer_idx += 1
+                tokens_per_expert_E = tokens_per_expert_E.float()
 
                 # update the expert bias
                 # this is not exactly the same as https://arxiv.org/pdf/2408.15664 proposed
@@ -1113,18 +1106,14 @@ def register_moe_load_balancing_hook(
 
     moe_layers = [moe for _transformer_block, moe in _iter_moe_layers(model_parts)]
     balanced_layers = [moe for moe in moe_layers if moe.load_balance_coeff is not None]
-    if 0 < len(balanced_layers) < len(moe_layers):
+    if not allow_mixed_coefficients and 0 < len(balanced_layers) < len(moe_layers):
         raise ValueError(
             "MoE load_balance_coeff must be configured consistently "
             "across all MoE layers. Either set it for every MoE layer "
             "or leave it unset for all MoE layers."
         )
     if _should_register_moe_balancing_hook(balanced_layers):
-        optimizers.register_step_pre_hook(
-            lambda *args, **kwargs: _update_expert_bias(
-                model_parts, parallelism_context=parallelism_context
-            )
-        )
+        optimizers.register_step_pre_hook(lambda *args, **kwargs: _update_expert_bias())
 
 
 def register_moe_quantile_balancing_hook(

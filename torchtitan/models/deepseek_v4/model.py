@@ -144,7 +144,9 @@ class DeepSeekV4Model(MTPDecoder):
         from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
         from torchtitan.models.common.moe import register_moe_load_balancing_hook
 
-        register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+        register_moe_load_balancing_hook(
+            optimizers, model_parts, parallelism_context, allow_mixed_coefficients=True
+        )
         register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
 
     @dataclass(kw_only=True, slots=True)

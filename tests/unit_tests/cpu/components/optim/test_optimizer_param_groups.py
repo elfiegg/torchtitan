@@ -267,6 +267,33 @@ class TestOptimizerConfig(unittest.TestCase):
             torch.tensor([0, 0]),
         )
 
+    def test_moe_load_balancing_can_update_a_subset_including_mtp(self):
+        model = FakeMoEModel(load_balance_coeffs=(None, 0.2), mtp_load_balance_coeff=0.1)
+        config = OptimizersContainer.Config(
+            optimizers=[
+                AdamW.Config(pattern=r".*", fused=False, lr=0.0, weight_decay=0.0),
+            ],
+        )
+        container = config.build(model_parts=[model])
+        parallelism = FakeParallelismContext()
+        with self.assertRaisesRegex(ValueError, "load_balance_coeff must be configured consistently"):
+            register_moe_load_balancing_hook(container, [model], parallelism)
+        register_moe_load_balancing_hook(
+            container, [model], parallelism, allow_mixed_coefficients=True
+        )
+
+        container.step()
+
+        disabled = model.layers["0"].feed_forward
+        self.assertIsNone(disabled.expert_bias_E)
+        torch.testing.assert_close(disabled.router.tokens_per_expert_E, torch.tensor([10, 0]))
+        for moe, expected_bias in (
+            (model.layers["1"].feed_forward, torch.tensor([0.2, -0.2])),
+            (model.mtp_layers[0].feed_forward, torch.tensor([-0.1, 0.1])),
+        ):
+            torch.testing.assert_close(moe.expert_bias_E, expected_bias)
+            torch.testing.assert_close(moe.router.tokens_per_expert_E, torch.tensor([0, 0]))
+
     def test_moe_load_balancing_updates_a_block_with_its_moe_as_mlp(self):
         model = FakeMoEModel()
         model.layers["0"] = FakeMlpMoEBlock(0.1, [10, 0])
