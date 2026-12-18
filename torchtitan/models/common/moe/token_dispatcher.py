@@ -12,6 +12,7 @@ import torch
 import torch_remat as remat
 from torch.distributed._functional_collectives import all_to_all_single
 
+from torchtitan.distributed.local_compile import local_compile
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_group
 from torchtitan.models.base.module import Module
@@ -78,6 +79,17 @@ def _weighted_gather_sum(
     rows_TKD = _PermuteRows.apply(routed_output_ND, row_of_route_N).unflatten(
         0, topk_scores_TK.shape
     )
+    return _weighted_reduce_routes(rows_TKD, topk_scores_TK, output_dtype)
+
+
+@local_compile("moe_weighted_reduce", is_batch_invariant=False, is_bitwise=False)
+def _weighted_reduce_routes(
+    rows_TKD: torch.Tensor,
+    topk_scores_TK: torch.Tensor,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    # Compile only the local arithmetic so the FP32 product can reduce without
+    # a full intermediate write. The dispatcher still owns the row permutation.
     # Promote the product without saving a float32 copy of the rows for backward.
     return (rows_TKD * topk_scores_TK.float().unsqueeze(-1)).sum(dim=1).to(output_dtype)
 

@@ -8,6 +8,7 @@ import unittest
 
 import torch
 
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
 
 
@@ -68,15 +69,23 @@ class TestCombine(unittest.TestCase):
         compiled = torch.compile(
             dispatcher.combine, backend="aot_eager", fullgraph=True
         )
-        for combine in (dispatcher.combine, compiled):
+        self.addCleanup(LocalCompileConfig().apply)
+        exact = {"rtol": 0, "atol": 0}
+        cases = (
+            (dispatcher.combine, [], exact),
+            (compiled, [], exact),
+            (dispatcher.combine, ["moe_weighted_reduce"], {}),
+        )
+        for combine, regions, tolerances in cases:
+            LocalCompileConfig(regions=regions).apply()
             routed_ND, counts_E, metadata = dispatcher.dispatch(
                 x_TD, scores_TK, ids_TK, routing_map_TE
             )
             scales_N = torch.arange(1, 5).repeat_interleave(counts_E)
             actual = combine(routed_ND * scales_N[:, None], metadata, x_TD)
             grads = torch.autograd.grad(actual, (x_TD, scores_TK), grad_TD)
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            torch.testing.assert_close(grads, expected_grads, rtol=0, atol=0)
+            torch.testing.assert_close(actual, expected, **tolerances)
+            torch.testing.assert_close(grads, expected_grads, **tolerances)
 
 
 if __name__ == "__main__":
