@@ -69,6 +69,41 @@ class TestDeepSeekV4MTPInputs(unittest.TestCase):
         self.enterContext(patch.dict(AuxLoss._group_counts, clear=True))
         self.enterContext(patch.dict(AuxLoss.group_acc, clear=True))
 
+    def test_preprocess_inputs_builds_metadata_for_mtp_only_swa(self):
+        with torch.device("meta"):
+            model = build_model_config(
+                "deepseek_v4_pro",
+                seq_len=512,
+                n_mtp_layers=1,
+                parallelism=ParallelismConfig(expert_parallel_degree=1),
+            ).build()
+        mtp_attention = type(model.mtp_layers[0].attention.inner_attention)
+        self.assertTrue(
+            all(
+                type(layer.attention.inner_attention) is not mtp_attention
+                for layer in model.layers.values()
+            )
+        )
+        positions = torch.cat(
+            (torch.arange(256), torch.arange(255), torch.zeros(1, dtype=torch.long))
+        )
+        padding_mask = torch.arange(512) >= 511
+        _, _, model_kwargs, _ = _preprocess(
+            model,
+            {
+                "input": torch.zeros_like(positions),
+                "labels": torch.ones_like(positions).masked_fill(
+                    padding_mask, IGNORE_INDEX
+                ),
+                "positions": positions,
+                "padding_mask": padding_mask,
+            },
+            max_num_documents=2,
+        )
+        metadata = model_kwargs["attention_metadata"][mtp_attention]
+        self.assertEqual(metadata.cu_seq_q.tolist(), [0, 256, 511, 512])
+        self.assertEqual(metadata.cu_seq_compressed.tolist(), [0, 0, 0, 0])
+
     def test_preprocess_inputs_prepares_each_depth(self):
         num_mtp_layers = 4
         with torch.device("meta"):
