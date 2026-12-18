@@ -20,6 +20,7 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.rope import (
     _maybe_check_max_pos,
+    _RotateTail,
     _yarn_inv_freq,
     ComplexRoPE,
     ComplexVisionRoPE,
@@ -422,3 +423,39 @@ class TestRoPEBufferDtypeGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_packed_rope_tail_accepts_autograd_gradient_layouts():
+    generator = torch.Generator().manual_seed(17)
+    query = torch.randn(7, 3, 16, dtype=torch.bfloat16, generator=generator)
+    query.requires_grad_()
+    positions = torch.tensor([0, 1, 4, 4, 7, 3, 0])
+    rope = ComplexRoPE.Config(dim=8, max_context_length=16).build()
+    cache = torch.view_as_real(rope._reshape_cache(query, positions))
+    cos, sin = cache[..., 0], cache[..., 1]
+    layouts = {
+        "contiguous": torch.randn(query.shape, dtype=query.dtype, generator=generator),
+        "transposed": torch.randn(
+            3, 7, 16, dtype=query.dtype, generator=generator
+        ).transpose(0, 1),
+        "strided_tail": torch.randn(
+            7, 3, 32, dtype=query.dtype, generator=generator
+        )[..., ::2],
+        "odd_leading_stride": torch.randn(
+            7, 3, 17, dtype=query.dtype, generator=generator
+        )[..., :16],
+        "odd_offset": torch.randn(
+            query.numel() + 1, dtype=query.dtype, generator=generator
+        )[1:].view(query.shape),
+        "expanded": torch.ones((), dtype=query.dtype).expand_as(query),
+    }
+    for inverse in (False, True):
+        prefix, tail = query.split((8, 8), dim=-1)
+        tail = rope(tail, positions=positions, inverse=inverse)
+        expected = torch.cat((prefix, tail), dim=-1)
+        actual = _RotateTail.apply(query, cos, -sin if inverse else sin)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        for name, grad in layouts.items():
+            (expected_grad,) = torch.autograd.grad(expected, query, grad, retain_graph=True)
+            (actual_grad,) = torch.autograd.grad(actual, query, grad, retain_graph=True)
+            torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0, msg=name)
