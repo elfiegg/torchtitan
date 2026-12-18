@@ -13,6 +13,7 @@ from typing import Any
 import torch
 
 from torchtitan.components.data.types import TrainingMicrobatch
+from torchtitan.components.loss import CompactChunkedLossWrapper
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graphs_supported,
@@ -468,6 +469,8 @@ class GraphTrainer(Trainer):
         """
 
         def __post_init__(self) -> None:
+            if isinstance(self.loss, CompactChunkedLossWrapper.Config):
+                raise ValueError("Compact readout requires the eager trainer.")
             Trainer.Config.__post_init__(self)
             if self.training.accelerator_graph_per_microbatch_group:
                 raise ValueError(

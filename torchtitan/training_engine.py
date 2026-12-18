@@ -19,7 +19,11 @@ from torch.distributed.fsdp import FSDPModule
 
 from torchtitan.components.checkpointer import BaseCheckpointManager, CheckpointManager
 from torchtitan.components.data.types import TrainingMicrobatch
-from torchtitan.components.loss import ChunkedLossWrapper, Loss
+from torchtitan.components.loss import (
+    ChunkedLossWrapper,
+    CompactChunkedLossWrapper,
+    Loss,
+)
 from torchtitan.components.optim import Optim
 from torchtitan.config import Configurable, TORCH_DTYPE_MAP
 from torchtitan.config.configs import (
@@ -155,6 +159,18 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         """Optional rank-wide Dist-MoE memory and pipeline-slot policy."""
 
         def __post_init__(self) -> None:
+            if isinstance(self.loss, CompactChunkedLossWrapper.Config) and (
+                self.parallelism.tensor_parallel_degree > 1
+                or self.debug.spmd_typechecking
+                or (
+                    not self.training.disable_accelerator_graphs
+                    and accelerator_graphs_supported()
+                )
+            ):
+                raise ValueError(
+                    "Compact readout requires tensor parallel degree 1 and disabled "
+                    "typechecking and training accelerator graphs."
+                )
             if (
                 self.profiler.kernel_spans is not None
                 and self.training.disable_accelerator_graphs

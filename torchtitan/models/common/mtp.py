@@ -371,7 +371,11 @@ class MTPLossWrapper(Loss[tuple[torch.Tensor, ...]]):
         """Loss applied to the main prediction and every MTP depth."""
 
     def __init__(self, config: Config):
-        self.loss_fn: LossFunction = config.loss_fn.build()
+        loss_fn = config.loss_fn.build()
+        self.loss_fn: LossFunction = loss_fn
+        self.supports_ignored_token_compaction = getattr(
+            loss_fn, "supports_ignored_token_compaction", False
+        )
         self.mtp_scale = config.mtp_scale
 
     def __call__(
